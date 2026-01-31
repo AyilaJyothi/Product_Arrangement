@@ -1,6 +1,3 @@
-data/ 
-models/ 
-*.pt 
-data/ 
-models/ 
-*.pt 
+# Ignore large dataset folders
+data/SKU110K_fixed/images/
+data/SKU110K_fixed/labels/

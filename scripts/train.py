@@ -4,7 +4,7 @@ model = YOLO("yolov8n.pt")
 
 model.train(
     data="data/SKU110K_fixed/data.yaml",
-    epochs=20,
+    epochs=40,
     imgsz=416,
     batch=32
 )
