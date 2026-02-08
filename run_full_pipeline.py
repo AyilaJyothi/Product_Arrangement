@@ -1,39 +1,280 @@
-from ultralytics import YOLO
 import cv2
-from scripts.arrangement_check import check_arrangement
+import pytesseract
+import numpy as np
+from pytesseract import Output
+import json
+import os
+import argparse
+from scripts.check_arrangement import check_arrangement
 
-model = YOLO("models/best.pt")
+# ===============================
+# TESSERACT PATH
+# ===============================
+pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 
-image_path = "test_images/shelf.jpg"
-results = model(image_path)
+# ===============================
+# YOLO IMPORT
+# ===============================
+try:
+    from ultralytics import YOLO
+    USE_YOLO = True
+    print("✓ YOLOv8 loaded successfully\n")
+except ImportError:
+    USE_YOLO = False
+    print("✗ YOLOv8 not found. Install with: pip install ultralytics\n")
 
-img = cv2.imread(image_path)
+# ===============================
+# EASYOCR INIT (ONCE — HUGE SPEED FIX)
+# ===============================
+try:
+    import easyocr
+    OCR_READER = easyocr.Reader(['en'], gpu=False)
+    USE_EASYOCR = True
+    print("✓ EasyOCR initialized once\n")
+except:
+    OCR_READER = None
+    USE_EASYOCR = False
+    print("✗ EasyOCR not available, using Tesseract\n")
 
-boxes = []
-for r in results:
-    for b in r.boxes.xyxy:
-        x1, y1, x2, y2 = map(int, b)
-        boxes.append((x1, y1, x2, y2))
+# ===============================
+# ARGUMENT PARSING
+# ===============================
+parser = argparse.ArgumentParser()
+parser.add_argument('--image', type=str, required=True, help='Path to input image')
+args = parser.parse_args()
+image_path = args.image
 
-status, messages, wrong_boxes = check_arrangement(boxes)
+# ===============================
+# PATH SETUP
+# ===============================
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+model_path = os.path.join(SCRIPT_DIR, "models", "best.pt")
 
-for x1, y1, x2, y2 in boxes:
-    if (x1, y1, x2, y2) in wrong_boxes:
-        # 🔴 RED CIRCLE on wrong product
-        cx = (x1 + x2) // 2
-        cy = (y1 + y2) // 2
-        radius = max((x2 - x1), (y2 - y1)) // 2
-        cv2.circle(img, (cx, cy), radius, (0, 0, 255), 3)
+output_folder = os.path.join(SCRIPT_DIR, "results")
+os.makedirs(output_folder, exist_ok=True)
+
+# ===============================
+# LOAD IMAGE
+# ===============================
+image = cv2.imread(image_path)
+if image is None:
+    raise FileNotFoundError(f"Image not found: {image_path}")
+
+original_image = image.copy()
+image_height, image_width = original_image.shape[:2]
+
+# ===============================
+# YOLO DETECTION
+# ===============================
+product_regions = []
+
+if USE_YOLO:
+    model = YOLO(model_path)
+    results = model(image_path, conf=0.3)
+
+    for result in results:
+        for box in result.boxes:
+            x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+
+            product_regions.append({
+                "bbox": (x1, y1, x2, y2),
+                "x_center": (x1 + x2) // 2,
+                "y_center": (y1 + y2) // 2,
+                "region_img": original_image[y1:y2, x1:x2]
+            })
+
+    print(f"✓ Detected {len(product_regions)} products\n")
+
+# ===============================
+# FALLBACK SPLIT
+# ===============================
+if not product_regions:
+    mid_y = image_height // 2
+    product_regions = [
+        {
+            "bbox": (0, 0, image_width, mid_y),
+            "x_center": image_width // 2,
+            "y_center": mid_y // 2,
+            "region_img": original_image[:mid_y]
+        },
+        {
+            "bbox": (0, mid_y, image_width, image_height),
+            "x_center": image_width // 2,
+            "y_center": (mid_y + image_height) // 2,
+            "region_img": original_image[mid_y:]
+        }
+    ]
+
+# ===============================
+# FAST OCR FUNCTION
+# ===============================
+def extract_text_from_region(region_img):
+    h, w = region_img.shape[:2]
+
+    # Resize for speed
+    if max(h, w) > 400:
+        scale = 400 / max(h, w)
+        region_img = cv2.resize(region_img, (int(w * scale), int(h * scale)))
+
+    # EasyOCR
+    if USE_EASYOCR and OCR_READER:
+        results = OCR_READER.readtext(region_img, detail=1)
+        return [text.strip() for (_, text, conf) in results if conf > 0.3]
+
+    # Tesseract fallback
+    gray = cv2.cvtColor(region_img, cv2.COLOR_BGR2GRAY)
+    gray = cv2.GaussianBlur(gray, (3, 3), 0)
+
+    data = pytesseract.image_to_data(
+        gray, output_type=Output.DICT, config="--oem 1 --psm 6"
+    )
+
+    return [
+        data["text"][i].strip()
+        for i in range(len(data["text"]))
+        if data["text"][i].strip()
+    ]
+
+# ===============================
+# PRODUCT NAME EXTRACTION
+# ===============================
+def extract_product_name(text_list):
+    if not text_list:
+        return "unknown"
+
+    clean = []
+    for t in text_list:
+        t = t.strip("[](){}'\".,;:!?")
+        if any(c.isalpha() for c in t):
+            clean.append(t)
+
+    return max(clean, key=len) if clean else "unknown"
+
+# ===============================
+# GROUP BY ROWS
+# ===============================
+def group_by_rows(regions, row_distance=30):
+    regions = sorted(regions, key=lambda r: r["y_center"])
+    rows = []
+    current = [regions[0]]
+
+    for r in regions[1:]:
+        if abs(r["y_center"] - np.mean([x["y_center"] for x in current])) < row_distance:
+            current.append(r)
+        else:
+            rows.append(current)
+            current = [r]
+
+    rows.append(current)
+    return rows
+
+rows = group_by_rows(product_regions)
+
+# ===============================
+# BUILD DETECTIONS
+# ===============================
+detections_for_arrangement = []
+results_by_rows = []
+product_names_by_row = []
+
+for row in rows:
+    row = sorted(row, key=lambda r: r["x_center"])
+    row_names = []
+    row_texts = []
+
+    for product in row:
+        text_list = extract_text_from_region(product["region_img"])
+        name = extract_product_name(text_list)
+
+        row_names.append(name)
+        row_texts.append(text_list)
+
+        detections_for_arrangement.append({
+            "label": name,
+            "ocr_text": text_list,
+            "x_center": product["x_center"],
+            "y_center": product["y_center"],
+            "bbox": product["bbox"]
+        })
+
+    results_by_rows.append(row_texts)
+    product_names_by_row.append(row_names)
+
+# ===============================
+# CHECK ARRANGEMENT
+# ===============================
+status, messages, wrong_boxes = check_arrangement(
+    detections_for_arrangement, row_thresh=30
+)
+
+# ===============================
+# ANNOTATION
+# ===============================
+annotated_img = original_image.copy()
+
+for det in detections_for_arrangement:
+    x1, y1, x2, y2 = det["bbox"]
+    cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+    radius = max(x2 - x1, y2 - y1) // 2
+
+    if det["bbox"] in wrong_boxes:
+        cv2.circle(annotated_img, (cx, cy), radius, (0, 0, 255), 3)
+        cv2.putText(
+            annotated_img,
+            f"MISPLACED:{det['label']}",
+            (x1, y1 - 10),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (0, 0, 255),
+            2,
+        )
     else:
-        # 🟢 GREEN box for correct products
-        cv2.rectangle(img, (x1, y1), (x2, y2), (0,255,0), 2)
+        cv2.rectangle(annotated_img, (x1, y1), (x2, y2), (0, 255, 0), 2)
+        cv2.putText(
+            annotated_img,
+            det["label"],
+            (x1, y1 - 10),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (0, 255, 0),
+            1,
+        )
 
-color = (0,255,0) if status == "CORRECT" else (0,0,255)
-cv2.putText(img, status, (30,40), cv2.FONT_HERSHEY_SIMPLEX, 1, color, 3)
+cv2.putText(
+    annotated_img,
+    f"STATUS: {status}",
+    (30, 40),
+    cv2.FONT_HERSHEY_SIMPLEX,
+    1,
+    (0, 255, 0) if status == "CORRECT" else (0, 0, 255),
+    3,
+)
 
-print("\nRESULT:", status)
-for m in messages:
-    print("-", m)
+# ===============================
+# SAVE OUTPUTS
+# ===============================
+output_image_path = os.path.join(output_folder, "annotated_" + os.path.basename(image_path))
+cv2.imwrite(output_image_path, annotated_img)
 
-cv2.imshow("SmartStock AI Arrangement Result", img)
+json_path = os.path.join(output_folder, "detection_results.json")
+with open(json_path, "w") as f:
+    json.dump(
+        {
+            "status": status,
+            "messages": messages,
+            "misplaced_boxes": [
+                {"x1": b[0], "y1": b[1], "x2": b[2], "y2": b[3]} for b in wrong_boxes
+            ],
+            "row_wise_ocr": results_by_rows,
+            "row_wise_products": product_names_by_row,
+        },
+        f,
+        indent=2,
+    )
+
+print(f"✓ Annotated image saved: {output_image_path}")
+print(f"✓ JSON saved: {json_path}")
+
+cv2.imshow("SmartStock AI - Arrangement Check", annotated_img)
 cv2.waitKey(0)
+cv2.destroyAllWindows()
